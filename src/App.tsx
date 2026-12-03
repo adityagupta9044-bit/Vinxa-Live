@@ -86,6 +86,7 @@ import { SummarySkeleton } from "./components/SummarySkeleton";
 import { BrandMark } from "./components/BrandMark";
 import { FloatingAssistant } from "./components/FloatingAssistant";
 import { AskMeetingsDrawer } from "./components/AskMeetingsDrawer";
+import { LandingPage } from "./components/LandingPage";
 import { exportMeetingToPdf } from "./utils/exportMeetingPdf";
 
 interface UserAccount {
@@ -237,6 +238,7 @@ function VinxaApp() {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [showAuthPortal, setShowAuthPortal] = useState(false);
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [signupUsername, setSignupUsername] = useState("");
@@ -693,6 +695,7 @@ function VinxaApp() {
     await signOut(auth);
     setCurrentUser(null);
     setShowSettingsModal(false);
+    setShowAuthPortal(false);
     setCurrentView("dashboard");
   };
 
@@ -1541,10 +1544,38 @@ ${meeting.transcript.map((t) => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).
     );
   }
 
-  // AUTH PORTAL
+  // LANDING PAGE & AUTH PORTAL
   if (!currentUser) {
+    if (!showAuthPortal) {
+      return (
+        <LandingPage
+          onOpenAuth={(mode) => {
+            setAuthMode(mode);
+            setAuthError("");
+            setShowAuthPortal(true);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode(!darkMode)}
+        />
+      );
+    }
+
     return (
-      <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex items-center justify-center p-4 selection:bg-indigo-500 selection:text-white">
+      <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex flex-col items-center justify-center p-4 selection:bg-indigo-500 selection:text-white">
+        <div className="max-w-md w-full mb-3">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthError("");
+              setShowAuthPortal(false);
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to overview</span>
+          </button>
+        </div>
         <div className="max-w-md w-full bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800/90 rounded-xl p-7 space-y-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
