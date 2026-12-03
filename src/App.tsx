@@ -49,15 +49,45 @@ import {
   Volume2,
   Lock,
   User,
-  Phone,
+  Mail,
   LogOut,
   Key
 } from "lucide-react";
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  updatePassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential
+} from "firebase/auth";
+import {
+  collection,
+  doc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  query,
+  where,
+  onSnapshot
+} from "firebase/firestore";
+import { logEvent } from "firebase/analytics";
+import {
+  auth,
+  db,
+  googleProvider,
+  getFirebaseAnalytics,
+  OperationType,
+  handleFirestoreError
+} from "./firebase";
 
 interface UserAccount {
+  uid: string;
   username: string;
-  mobile: string;
-  passwordHash: string;
+  email: string;
   createdAt: string;
 }
 
@@ -108,15 +138,15 @@ const PRESET_MEETINGS: MeetingRecord[] = [
     participants: ["Aditya (Lead Dev)", "Priya (AI Engineer)", "Rahul (UI/UX Designer)", "Neha (Product Manager)"],
     transcript: [
       { id: "t1", speaker: "Neha (Product Manager)", text: "Good morning team! Let's review the final feature set for Vinxa Live before our hackathon submission.", timestamp: "10:30:12" },
-      { id: "t2", speaker: "Aditya (Lead Dev)", text: "Morning! The secure login portal with mobile number and password authentication is fully operational.", timestamp: "10:30:45" },
+      { id: "t2", speaker: "Aditya (Lead Dev)", text: "Morning! The secure login portal with Firebase authentication is fully operational.", timestamp: "10:30:45" },
       { id: "t3", speaker: "Rahul (UI/UX Designer)", text: "The login portal UI looks exceptionally sleek in both light and dark modes.", timestamp: "10:31:20" },
-      { id: "t4", speaker: "Priya (AI Engineer)", text: "And account credentials are securely verified and stored.", timestamp: "10:32:05" }
+      { id: "t4", speaker: "Priya (AI Engineer)", text: "And meeting records are securely synced to Cloud Firestore.", timestamp: "10:32:05" }
     ],
-    summary: "Comprehensive review of Vinxa Live's secure login portal, credential verification, and account management features.",
-    keyTopics: ["Secure Login Portal", "Mobile Number Validation", "Password Encryption", "Account Management"],
+    summary: "Comprehensive review of Vinxa Live's Firebase authentication portal, real-time transcription, and cloud meeting management features.",
+    keyTopics: ["Firebase Authentication", "Cloud Firestore Sync", "Real-Time Transcription", "Account Management"],
     decisions: [
-      "Approved 10-digit mobile number and secure password validation rules.",
-      "Confirmed encrypted local user credential storage."
+      "Approved Firebase Email/Password and Google Sign-In authentication.",
+      "Confirmed Cloud Firestore persistence for meeting transcripts and summaries."
     ],
     actionItems: [
       { id: "a1", task: "Verify login persistence across sessions", assignee: "Aditya", deadline: "Today, 2:00 PM", completed: true },
@@ -126,30 +156,64 @@ const PRESET_MEETINGS: MeetingRecord[] = [
   }
 ];
 
-export default function App() {
-  // Auth state
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => {
-    const saved = localStorage.getItem("vinxa_current_user");
-    return saved ? JSON.parse(saved) : null;
-  });
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: "" };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMessage: error.message };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 text-center">
+            <AlertCircle className="w-10 h-10 text-rose-400 mx-auto" />
+            <h2 className="text-lg font-bold">Something went wrong</h2>
+            <p className="text-xs text-slate-400 break-words">{this.state.errorMessage}</p>
+            <button
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold"
+            >
+              Reload Application
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function VinxaApp() {
+  // Auth state (Firebase Auth)
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
 
   const [authMode, setAuthMode] = useState<"login" | "signup">("login");
-  const [loginMobile, setLoginMobile] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [signupUsername, setSignupUsername] = useState("");
-  const [signupMobile, setSignupMobile] = useState("");
+  const [signupEmail, setSignupEmail] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
   const [signupConfirm, setSignupConfirm] = useState("");
   const [authError, setAuthError] = useState("");
 
   // Account Settings Modal
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [updateUsername, setUpdateUsername] = useState(currentUser?.username || "");
-  const [updateMobile, setUpdateMobile] = useState(currentUser?.mobile || "");
+  const [updateUsername, setUpdateUsername] = useState("");
   const [currentPasswordInput, setCurrentPasswordInput] = useState("");
   const [newPasswordInput, setNewPasswordInput] = useState("");
   const [settingsError, setSettingsError] = useState("");
   const [settingsSuccess, setSettingsSuccess] = useState("");
+  const [firestoreNotice, setFirestoreNotice] = useState("");
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_dark_mode");
@@ -161,21 +225,48 @@ export default function App() {
   }, [darkMode]);
 
   useEffect(() => {
-    if (currentUser) {
-      localStorage.setItem("vinxa_current_user", JSON.stringify(currentUser));
-      setUpdateUsername(currentUser.username);
-      setUpdateMobile(currentUser.mobile);
-    } else {
-      localStorage.removeItem("vinxa_current_user");
-    }
-  }, [currentUser]);
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser) {
+        const displayUsername = fbUser.displayName || fbUser.email?.split("@")[0] || "User";
+        const account: UserAccount = {
+          uid: fbUser.uid,
+          username: displayUsername,
+          email: fbUser.email || "",
+          createdAt: fbUser.metadata.creationTime || new Date().toLocaleDateString()
+        };
+        setCurrentUser(account);
+        setUpdateUsername(account.username);
+        setParticipants((prev) => {
+          const filtered = prev.filter((p) => !p.endsWith("(Host)"));
+          return [`${account.username} (Host)`, ...filtered];
+        });
+
+        try {
+          await setDoc(
+            doc(db, "users", fbUser.uid),
+            {
+              uid: fbUser.uid,
+              username: displayUsername,
+              email: fbUser.email || "",
+              updatedAt: new Date().toISOString()
+            },
+            { merge: true }
+          );
+          setFirestoreNotice("");
+        } catch (error) {
+          console.warn("Unable to sync user profile to Firestore:", error);
+        }
+      } else {
+        setCurrentUser(null);
+      }
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
 
   // Navigation & View State
   const [currentView, setCurrentView] = useState<"dashboard" | "live" | "review" | "history">("dashboard");
-  const [meetings, setMeetings] = useState<MeetingRecord[]>(() => {
-    const saved = localStorage.getItem("vinxa_meetings");
-    return saved ? JSON.parse(saved) : PRESET_MEETINGS;
-  });
+  const [meetings, setMeetings] = useState<MeetingRecord[]>(PRESET_MEETINGS);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
 
   // Live Meeting State
@@ -224,6 +315,7 @@ export default function App() {
   const [filterSentiment, setFilterSentiment] = useState("All");
   const [showShareModal, setShowShareModal] = useState(false);
   const [shareLinkCopied, setShareLinkCopied] = useState(false);
+  const [pairLinkCopied, setPairLinkCopied] = useState(false);
 
   const timerRef = useRef<any>(null);
   const simulationIntervalRef = useRef<any>(null);
@@ -231,8 +323,53 @@ export default function App() {
   const transcriptEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    localStorage.setItem("vinxa_meetings", JSON.stringify(meetings));
-  }, [meetings]);
+    if (!authReady || !currentUser) {
+      setMeetings(PRESET_MEETINGS);
+      return;
+    }
+
+    const meetingsQuery = query(
+      collection(db, "meetings"),
+      where("ownerId", "==", currentUser.uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      meetingsQuery,
+      (snapshot) => {
+        const docs: (MeetingRecord & { createdAtMs?: number })[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            title: data.title || "Untitled Meeting",
+            date: data.date || "",
+            duration: data.duration || "00:00",
+            participants: Array.isArray(data.participants) ? data.participants : [],
+            transcript: Array.isArray(data.transcript) ? data.transcript : [],
+            summary: data.summary || "",
+            keyTopics: Array.isArray(data.keyTopics) ? data.keyTopics : [],
+            decisions: Array.isArray(data.decisions) ? data.decisions : [],
+            actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+            sentiment: data.sentiment || "Productive",
+            createdAtMs: typeof data.createdAtMs === "number" ? data.createdAtMs : 0
+          };
+        });
+        docs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        setMeetings(docs.length > 0 ? docs : PRESET_MEETINGS);
+        setFirestoreNotice("");
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, "meetings");
+        } catch (err) {
+          setFirestoreNotice(
+            "Firestore sync requires security rules allowing authenticated users to read/write their own meetings."
+          );
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authReady, currentUser]);
 
   useEffect(() => {
     if (currentView === "live") {
@@ -263,8 +400,31 @@ export default function App() {
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
   };
 
-  // Auth Handlers
-  const handleSignup = (e: React.FormEvent) => {
+  // Firebase Auth Handlers
+  const formatFirebaseAuthError = (err: any) => {
+    const code = err?.code || "";
+    if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") {
+      return "Invalid email or password.";
+    }
+    if (code === "auth/email-already-in-use") {
+      return "An account with this email already exists.";
+    }
+    if (code === "auth/weak-password") {
+      return "Password must be at least 6 characters long.";
+    }
+    if (code === "auth/invalid-email") {
+      return "Please enter a valid email address.";
+    }
+    if (code === "auth/operation-not-allowed") {
+      return "This sign-in provider is not enabled yet in your Firebase Console (Authentication > Sign-in method).";
+    }
+    if (code === "auth/popup-closed-by-user") {
+      return "Sign-in popup was closed before completing.";
+    }
+    return err?.message || "Authentication failed. Please try again.";
+  };
+
+  const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
 
@@ -272,9 +432,8 @@ export default function App() {
       setAuthError("Please enter a username.");
       return;
     }
-    const mobileRegex = /^\d{10}$/;
-    if (!mobileRegex.test(signupMobile)) {
-      setAuthError("Please enter a valid 10-digit mobile number.");
+    if (!signupEmail.trim() || !signupEmail.includes("@")) {
+      setAuthError("Please enter a valid email address.");
       return;
     }
     if (signupPassword.length < 6) {
@@ -286,31 +445,33 @@ export default function App() {
       return;
     }
 
-    const usersList: UserAccount[] = JSON.parse(localStorage.getItem("vinxa_users") || "[]");
-    if (usersList.some(u => u.mobile === signupMobile)) {
-      setAuthError("An account with this mobile number already exists.");
-      return;
+    setAuthBusy(true);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, signupEmail.trim(), signupPassword);
+      await updateProfile(cred.user, { displayName: signupUsername.trim() });
+      const analytics = getFirebaseAnalytics();
+      if (analytics) {
+        logEvent(analytics, "sign_up", { method: "email" });
+      }
+      setCurrentUser({
+        uid: cred.user.uid,
+        username: signupUsername.trim(),
+        email: cred.user.email || signupEmail.trim(),
+        createdAt: new Date().toLocaleDateString()
+      });
+    } catch (err: any) {
+      setAuthError(formatFirebaseAuthError(err));
+    } finally {
+      setAuthBusy(false);
     }
-
-    const newUser: UserAccount = {
-      username: signupUsername.trim(),
-      mobile: signupMobile,
-      passwordHash: btoa(signupPassword), // Secure encoding representation
-      createdAt: new Date().toLocaleDateString()
-    };
-
-    usersList.push(newUser);
-    localStorage.setItem("vinxa_users", JSON.stringify(usersList));
-    setCurrentUser(newUser);
   };
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
 
-    const mobileRegex = /^\d{10}$/;
-    if (!mobileRegex.test(loginMobile)) {
-      setAuthError("Please enter a valid 10-digit mobile number.");
+    if (!loginEmail.trim() || !loginEmail.includes("@")) {
+      setAuthError("Please enter a valid email address.");
       return;
     }
     if (!loginPassword) {
@@ -318,65 +479,100 @@ export default function App() {
       return;
     }
 
-    const usersList: UserAccount[] = JSON.parse(localStorage.getItem("vinxa_users") || "[]");
-    const found = usersList.find(u => u.mobile === loginMobile && u.passwordHash === btoa(loginPassword));
-
-    if (!found) {
-      setAuthError("Invalid mobile number or password.");
-      return;
+    setAuthBusy(true);
+    try {
+      await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+      const analytics = getFirebaseAnalytics();
+      if (analytics) {
+        logEvent(analytics, "login", { method: "email" });
+      }
+    } catch (err: any) {
+      setAuthError(formatFirebaseAuthError(err));
+    } finally {
+      setAuthBusy(false);
     }
-
-    setCurrentUser(found);
   };
 
-  const handleUpdateAccount = (e: React.FormEvent) => {
+  const handleGoogleSignIn = async () => {
+    setAuthError("");
+    setAuthBusy(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      const analytics = getFirebaseAnalytics();
+      if (analytics) {
+        logEvent(analytics, "login", { method: "google" });
+      }
+    } catch (err: any) {
+      setAuthError(formatFirebaseAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleUpdateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setSettingsError("");
     setSettingsSuccess("");
 
-    if (!currentUser) return;
+    if (!currentUser || !auth.currentUser) return;
 
     if (!updateUsername.trim()) {
       setSettingsError("Username cannot be empty.");
       return;
     }
-    const mobileRegex = /^\d{10}$/;
-    if (!mobileRegex.test(updateMobile)) {
-      setSettingsError("Please enter a valid 10-digit mobile number.");
-      return;
-    }
 
-    if (btoa(currentPasswordInput) !== currentUser.passwordHash) {
-      setSettingsError("Current password is required and must be correct to update account credentials.");
-      return;
-    }
-
-    let updatedPasswordHash = currentUser.passwordHash;
-    if (newPasswordInput) {
-      if (newPasswordInput.length < 6) {
-        setSettingsError("New password must be at least 6 characters.");
-        return;
+    try {
+      if (newPasswordInput) {
+        if (newPasswordInput.length < 6) {
+          setSettingsError("New password must be at least 6 characters.");
+          return;
+        }
+        if (!currentPasswordInput) {
+          setSettingsError("Current password is required to set a new password.");
+          return;
+        }
+        if (auth.currentUser.email) {
+          const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPasswordInput);
+          await reauthenticateWithCredential(auth.currentUser, credential);
+        }
+        await updatePassword(auth.currentUser, newPasswordInput);
       }
-      updatedPasswordHash = btoa(newPasswordInput);
+
+      await updateProfile(auth.currentUser, { displayName: updateUsername.trim() });
+
+      try {
+        await setDoc(
+          doc(db, "users", currentUser.uid),
+          {
+            uid: currentUser.uid,
+            username: updateUsername.trim(),
+            email: currentUser.email,
+            updatedAt: new Date().toISOString()
+          },
+          { merge: true }
+        );
+      } catch (fsErr) {
+        try {
+          handleFirestoreError(fsErr, OperationType.WRITE, `users/${currentUser.uid}`);
+        } catch {
+          // Non-fatal if rules aren't deployed yet; Firebase Auth profile is updated
+        }
+      }
+
+      setCurrentUser({
+        ...currentUser,
+        username: updateUsername.trim()
+      });
+      setSettingsSuccess("Account updated successfully!");
+      setCurrentPasswordInput("");
+      setNewPasswordInput("");
+    } catch (err: any) {
+      setSettingsError(formatFirebaseAuthError(err));
     }
-
-    const updatedUser: UserAccount = {
-      ...currentUser,
-      username: updateUsername.trim(),
-      mobile: updateMobile,
-      passwordHash: updatedPasswordHash
-    };
-
-    const usersList: UserAccount[] = JSON.parse(localStorage.getItem("vinxa_users") || "[]");
-    const newUsersList = usersList.map(u => u.mobile === currentUser.mobile ? updatedUser : u);
-    localStorage.setItem("vinxa_users", JSON.stringify(newUsersList));
-    setCurrentUser(updatedUser);
-    setSettingsSuccess("Account updated successfully!");
-    setCurrentPasswordInput("");
-    setNewPasswordInput("");
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await signOut(auth);
     setCurrentUser(null);
     setCurrentView("dashboard");
   };
@@ -587,7 +783,32 @@ export default function App() {
       sentiment: aiResult.sentiment
     };
 
-    setMeetings([newRecord, ...meetings]);
+    if (currentUser) {
+      try {
+        await setDoc(doc(db, "meetings", newRecord.id), {
+          ...newRecord,
+          ownerId: currentUser.uid,
+          createdAtMs: Date.now()
+        });
+        const analytics = getFirebaseAnalytics();
+        if (analytics) {
+          logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
+        }
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, `meetings/${newRecord.id}`);
+        } catch {
+          setFirestoreNotice(
+            "Meeting saved in session, but Cloud Firestore rejected the write. Check your Firestore security rules."
+          );
+        }
+      }
+    }
+
+    setMeetings((prev) => {
+      const withoutPreset = prev.filter((m) => m.id !== "preset-1");
+      return [newRecord, ...withoutPreset];
+    });
     setSelectedMeeting(newRecord);
     setCurrentView("review");
   };
@@ -603,7 +824,6 @@ export default function App() {
 
   const handleRemoveParticipant = (nameToRemove: string) => {
     if (participants.length <= 1) {
-      alert("A meeting must have at least one participant.");
       return;
     }
     setParticipants(participants.filter(p => p !== nameToRemove));
@@ -658,14 +878,23 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
     window.print();
   };
 
-  const handleDeleteMeeting = (id: string) => {
-    if (confirm("Are you sure you want to delete this meeting recording and transcript?")) {
-      const updated = meetings.filter(m => m.id !== id);
-      setMeetings(updated);
-      if (selectedMeeting?.id === id) {
-        setSelectedMeeting(null);
-        setCurrentView("dashboard");
+  const handleDeleteMeeting = async (id: string) => {
+    if (currentUser && id !== "preset-1") {
+      try {
+        await deleteDoc(doc(db, "meetings", id));
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.DELETE, `meetings/${id}`);
+        } catch {
+          setFirestoreNotice("Unable to delete from Firestore. Check your Firestore security rules.");
+        }
       }
+    }
+    const updated = meetings.filter(m => m.id !== id);
+    setMeetings(updated);
+    if (selectedMeeting?.id === id) {
+      setSelectedMeeting(null);
+      setCurrentView("dashboard");
     }
   };
 
@@ -701,6 +930,19 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
     const matchesSentiment = filterSentiment === "All" || m.sentiment === filterSentiment;
     return matchesSearch && matchesSentiment;
   });
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 font-sans">
+        <div className="flex flex-col items-center space-y-3">
+          <div className="w-12 h-12 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20 animate-pulse">
+            <Zap className="w-6 h-6 fill-white" />
+          </div>
+          <p className="text-xs text-slate-400">Connecting to Vinxa Live...</p>
+        </div>
+      </div>
+    );
+  }
 
   // IF NOT LOGGED IN, RENDER SECURE LOGIN PORTAL
   if (!currentUser) {
@@ -749,15 +991,14 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
           {authMode === "login" ? (
             <form onSubmit={handleLogin} className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">10-Digit Mobile Number</label>
+                <label className="block text-xs font-medium text-slate-300">Email Address</label>
                 <div className="relative">
-                  <Phone className="absolute left-3.5 top-3 w-4 h-4 text-slate-500" />
+                  <Mail className="absolute left-3.5 top-3 w-4 h-4 text-slate-500" />
                   <input
-                    type="tel"
-                    maxLength={10}
-                    placeholder="e.g., 9876543210"
-                    value={loginMobile}
-                    onChange={(e) => setLoginMobile(e.target.value.replace(/\D/g, ""))}
+                    type="email"
+                    placeholder="e.g., aditya@example.com"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
                     className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -779,9 +1020,10 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
 
               <button
                 type="submit"
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm shadow-md transition-all shadow-indigo-500/20"
+                disabled={authBusy}
+                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold rounded-xl text-sm shadow-md transition-all shadow-indigo-500/20"
               >
-                Sign In to Account
+                {authBusy ? "Signing In..." : "Sign In to Account"}
               </button>
             </form>
           ) : (
@@ -801,15 +1043,14 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">10-Digit Mobile Number</label>
+                <label className="block text-xs font-medium text-slate-300">Email Address</label>
                 <div className="relative">
-                  <Phone className="absolute left-3.5 top-3 w-4 h-4 text-slate-500" />
+                  <Mail className="absolute left-3.5 top-3 w-4 h-4 text-slate-500" />
                   <input
-                    type="tel"
-                    maxLength={10}
-                    placeholder="e.g., 9876543210"
-                    value={signupMobile}
-                    onChange={(e) => setSignupMobile(e.target.value.replace(/\D/g, ""))}
+                    type="email"
+                    placeholder="e.g., aditya@example.com"
+                    value={signupEmail}
+                    onChange={(e) => setSignupEmail(e.target.value)}
                     className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -845,15 +1086,32 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
 
               <button
                 type="submit"
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm shadow-md transition-all shadow-indigo-500/20"
+                disabled={authBusy}
+                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold rounded-xl text-sm shadow-md transition-all shadow-indigo-500/20"
               >
-                Create Account & Login
+                {authBusy ? "Creating Account..." : "Create Account & Login"}
               </button>
             </form>
           )}
 
+          <div className="relative flex items-center py-1">
+            <div className="flex-grow border-t border-slate-800"></div>
+            <span className="shrink mx-3 text-[11px] text-slate-500">or</span>
+            <div className="flex-grow border-t border-slate-800"></div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            disabled={authBusy}
+            className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white font-semibold rounded-xl text-sm border border-slate-700 transition-all flex items-center justify-center space-x-2"
+          >
+            <Shield className="w-4 h-4 text-indigo-400" />
+            <span>Continue with Google</span>
+          </button>
+
           <div className="pt-4 border-t border-slate-800 text-center">
-            <p className="text-[11px] text-slate-500">🔒 Credentials are securely validated and stored for session continuity.</p>
+            <p className="text-[11px] text-slate-500">Secured by Firebase Authentication & Cloud Firestore.</p>
           </div>
         </div>
       </div>
@@ -962,6 +1220,21 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col">
+        {firestoreNotice && (
+          <div className="mb-4 p-3 rounded-xl border border-amber-800/70 bg-amber-950/50 text-amber-200 text-xs flex items-center justify-between gap-2 no-print">
+            <div className="flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>{firestoreNotice}</span>
+            </div>
+            <button
+              onClick={() => setFirestoreNotice("")}
+              className="text-amber-300 hover:text-white shrink-0"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* 1. DASHBOARD VIEW */}
         {currentView === "dashboard" && (
@@ -1616,13 +1889,26 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
                         <input
                           type="checkbox"
                           checked={act.completed}
-                          onChange={() => {
+                          onChange={async () => {
                             const updatedItems = selectedMeeting.actionItems.map(item =>
                               item.id === act.id ? { ...item, completed: !item.completed } : item
                             );
                             const updatedMeeting = { ...selectedMeeting, actionItems: updatedItems };
                             setSelectedMeeting(updatedMeeting);
                             setMeetings(meetings.map(m => m.id === updatedMeeting.id ? updatedMeeting : m));
+                            if (currentUser && updatedMeeting.id !== "preset-1") {
+                              try {
+                                await updateDoc(doc(db, "meetings", updatedMeeting.id), {
+                                  actionItems: updatedItems
+                                });
+                              } catch (err) {
+                                try {
+                                  handleFirestoreError(err, OperationType.UPDATE, `meetings/${updatedMeeting.id}`);
+                                } catch {
+                                  // Handled gracefully
+                                }
+                              }
+                            }
                           }}
                           className="mt-1 h-4 w-4 text-indigo-600 rounded border-slate-700 focus:ring-indigo-500 no-print"
                         />
@@ -1860,7 +2146,7 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
             <div className="text-center space-y-1">
               <h3 className="font-bold text-lg">Account & Credential Settings</h3>
               <p className={`text-xs ${darkMode ? "text-slate-400" : "text-slate-500"}`}>
-                Update your username, 10-digit mobile number, or secure password.
+                Update your username or secure password.
               </p>
             </div>
 
@@ -1891,14 +2177,13 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
               </div>
 
               <div className="space-y-1">
-                <label className="block text-xs font-medium">10-Digit Mobile Number</label>
+                <label className="block text-xs font-medium">Email Address</label>
                 <input
-                  type="tel"
-                  maxLength={10}
-                  value={updateMobile}
-                  onChange={(e) => setUpdateMobile(e.target.value.replace(/\D/g, ""))}
-                  className={`w-full text-xs px-3 py-2 border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
-                    darkMode ? "bg-slate-800 border-slate-700 text-white" : "bg-white border-slate-200 text-slate-900"
+                  type="email"
+                  readOnly
+                  value={currentUser.email}
+                  className={`w-full text-xs px-3 py-2 border rounded-xl opacity-75 cursor-not-allowed ${
+                    darkMode ? "bg-slate-800 border-slate-700 text-slate-300" : "bg-slate-100 border-slate-200 text-slate-600"
                   }`}
                 />
               </div>
@@ -2005,10 +2290,14 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
                     }`}
                   />
                   <button
-                    onClick={() => alert("Peer pairing link copied!")}
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${window.location.origin}/room/vinxa-live`);
+                      setPairLinkCopied(true);
+                      setTimeout(() => setPairLinkCopied(false), 2000);
+                    }}
                     className="px-3 py-1.5 bg-indigo-600 text-white rounded text-[11px] font-medium shrink-0"
                   >
-                    Copy
+                    {pairLinkCopied ? "Copied!" : "Copy"}
                   </button>
                 </div>
               </div>
@@ -2080,5 +2369,13 @@ ${meeting.transcript.map(t => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).jo
         </div>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <VinxaApp />
+    </ErrorBoundary>
   );
 }
